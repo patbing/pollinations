@@ -250,6 +250,7 @@ export async function generateSimpleText(c: Context<Env>): Promise<Response> {
         c,
         textInputs,
         query.safe,
+        new Set([1]),
     );
 
     return withSafetyHeaders(

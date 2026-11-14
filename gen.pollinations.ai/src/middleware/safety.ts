@@ -3,7 +3,7 @@ import type {
     CreateChatCompletionRequest,
     MessageContentPart,
 } from "@shared/schemas/openai.ts";
-import type { SafeValue } from "@shared/schemas/safety.ts";
+import type { SafetyFeature, SafeValue } from "@shared/schemas/safety.ts";
 import {
     invalidSafeTokens,
     normalizeSafeValue,
@@ -16,6 +16,7 @@ import { HTTPException } from "hono/http-exception";
 import type { Env } from "@/env.ts";
 import {
     applyGuardrail,
+    type BedrockGuardrailEnv,
     type BedrockResponse,
     resolveBedrockGuardrailEnv,
 } from "@/utils/bedrock-guardrail.ts";
@@ -37,9 +38,15 @@ type SafetyInput = string | string[] | ChatBody;
 
 type PreparedSafetyInput = {
     texts: string[];
+    // Indexes of developer-written instructions (system prompts).
+    instructions: ReadonlySet<number>;
     safe?: SafeValue;
     rebuild: (safeTexts: string[]) => SafetyInput;
 };
+
+type GuardrailInput = { originalIndex: number; text: string; offset: number };
+
+export const INSTRUCTION_ROLES = new Set(["system", "developer"]);
 
 export function applySafetyToInput(
     c: SafetyContext,
@@ -50,6 +57,7 @@ export function applySafetyToInput(
     c: SafetyContext,
     input: string[],
     safe?: SafeValue,
+    instructions?: ReadonlySet<number>,
 ): Promise<string[]>;
 export function applySafetyToInput(
     c: SafetyContext,
@@ -59,15 +67,22 @@ export async function applySafetyToInput(
     c: SafetyContext,
     input: SafetyInput,
     safe?: SafeValue,
+    instructions: ReadonlySet<number> = new Set(),
 ): Promise<SafetyInput> {
-    const prepared = prepareSafetyInput(input, safe);
-    const safeTexts = await checkSafetyTexts(c, prepared.texts, prepared.safe);
+    const prepared = prepareSafetyInput(input, safe, instructions);
+    const safeTexts = await checkSafetyTexts(
+        c,
+        prepared.texts,
+        prepared.instructions,
+        prepared.safe,
+    );
     return prepared.rebuild(safeTexts);
 }
 
 async function checkSafetyTexts(
     c: SafetyContext,
     texts: string[],
+    instructions: ReadonlySet<number>,
     bodySafe?: SafeValue,
 ): Promise<string[]> {
     const safeValue = resolveSafeValue(c, bodySafe);
@@ -82,37 +97,35 @@ async function checkSafetyTexts(
 
     setSafetyHeader(c, "X-Safety-Applied", [...features].join(","));
 
-    let response: BedrockResponse;
-    try {
-        const guardrailEnv = resolveBedrockGuardrailEnv(c.env);
-        if (!guardrailEnv) {
-            setSafetyHeader(c, "X-Safety-Status", "misconfigured");
-            throw new HTTPException(503, {
-                message: "Safety service not configured",
-            });
-        }
-        response = await applyGuardrail(
-            guardrailInputs.map((input) => input.text),
-            "INPUT",
-            guardrailEnv,
-        );
-    } catch (error) {
-        if (error instanceof HTTPException) throw error;
-        c.get("log").error("Bedrock guardrail failed: {error}", {
-            error: String(error),
-        });
-        setSafetyHeader(c, "X-Safety-Status", "unavailable");
+    const guardrailEnv = resolveBedrockGuardrailEnv(c.env);
+    if (!guardrailEnv) {
+        setSafetyHeader(c, "X-Safety-Status", "misconfigured");
         throw new HTTPException(503, {
-            message: "Safety service temporarily unavailable",
+            message: "Safety service not configured",
         });
     }
 
-    if (response.action !== "GUARDRAIL_INTERVENED") return texts;
-
-    const { blockedFeatures, redactedIds } = classifyTriggers(
-        response,
-        features,
+    const groups = await Promise.all(
+        guardrailGroups(guardrailInputs, features, instructions).map(
+            async (group) => ({
+                ...group,
+                response: await callGuardrail(c, group.inputs, guardrailEnv),
+            }),
+        ),
     );
+    const intervened = groups.filter(
+        (group) => group.response.action === "GUARDRAIL_INTERVENED",
+    );
+
+    const blockedFeatures = new Set<SafetyFeature>();
+    const redactedIds = new Set<string>();
+    for (const group of intervened) {
+        const triggers = classifyTriggers(group.response, group.features);
+        for (const feature of triggers.blockedFeatures) {
+            blockedFeatures.add(feature);
+        }
+        for (const id of triggers.redactedIds) redactedIds.add(id);
+    }
     if (blockedFeatures.size > 0) {
         throw new UpstreamError(400, {
             message: `Request blocked by safety filter: ${[...blockedFeatures].join(", ")}`,
@@ -124,17 +137,19 @@ async function checkSafetyTexts(
 
     const safeTexts = [...texts];
     let changed = false;
-    for (const [outputIndex, input] of guardrailInputs.entries()) {
-        const redacted = response.outputs?.[outputIndex]?.text;
-        if (!redacted || redacted === input.text) continue;
-        safeTexts[input.originalIndex] =
-            texts[input.originalIndex].slice(0, input.offset) + redacted;
-        changed = true;
+    for (const { inputs, response } of intervened) {
+        for (const [outputIndex, input] of inputs.entries()) {
+            const redacted = response.outputs?.[outputIndex]?.text;
+            if (!redacted || redacted === input.text) continue;
+            safeTexts[input.originalIndex] =
+                texts[input.originalIndex].slice(0, input.offset) + redacted;
+            changed = true;
+        }
     }
 
     if (changed) {
-        if (redactedIds.length > 0) {
-            setSafetyHeader(c, "X-Safety-Redacted", redactedIds.join(","));
+        if (redactedIds.size > 0) {
+            setSafetyHeader(c, "X-Safety-Redacted", [...redactedIds].join(","));
         }
         return safeTexts;
     }
@@ -142,13 +157,56 @@ async function checkSafetyTexts(
     return texts;
 }
 
+// Bedrock's prompt attack filter is meant for user input, and it flags
+// ordinary system prompts such as "You are a helpful assistant." (#19633).
+// Developer instructions are scanned without the shield feature.
+function guardrailGroups(
+    inputs: GuardrailInput[],
+    features: Set<SafetyFeature>,
+    instructions: ReadonlySet<number>,
+) {
+    if (!features.has("shield") || instructions.size === 0) {
+        return [{ inputs, features }];
+    }
+    const isInstruction = (input: GuardrailInput) =>
+        instructions.has(input.originalIndex);
+    return [
+        { inputs: inputs.filter((i) => !isInstruction(i)), features },
+        {
+            inputs: inputs.filter(isInstruction),
+            features: new Set([...features].filter((f) => f !== "shield")),
+        },
+    ].filter((group) => group.inputs.length > 0 && group.features.size > 0);
+}
+
+async function callGuardrail(
+    c: SafetyContext,
+    inputs: GuardrailInput[],
+    guardrailEnv: BedrockGuardrailEnv,
+): Promise<BedrockResponse> {
+    try {
+        return await applyGuardrail(
+            inputs.map((input) => input.text),
+            "INPUT",
+            guardrailEnv,
+        );
+    } catch (error) {
+        c.get("log").error("Bedrock guardrail failed: {error}", {
+            error: String(error),
+        });
+        setSafetyHeader(c, "X-Safety-Status", "unavailable");
+        throw new HTTPException(503, {
+            message: "Safety service temporarily unavailable",
+        });
+    }
+}
+
 function selectGuardrailInputs(texts: string[]) {
-    const inputs: { originalIndex: number; text: string; offset: number }[] =
-        [];
+    const inputs: GuardrailInput[] = [];
     let remainingChars = SAFETY_MAX_TEXT_CHARS;
     let remainingParts = SAFETY_MAX_TEXT_PARTS;
 
-    // Keep safety to one Bedrock call. For large requests, scan the latest
+    // Bound what goes to Bedrock. For large requests, scan the latest
     // text window and leave earlier context unchanged.
     for (
         let index = texts.length - 1;
@@ -210,22 +268,37 @@ function setSafetyHeader(c: SafetyContext, name: string, value: string): void {
 
 function prepareSafetyInput(
     input: SafetyInput,
-    safe?: SafeValue,
+    safe: SafeValue | undefined,
+    instructions: ReadonlySet<number>,
 ): PreparedSafetyInput {
     if (typeof input === "string") {
         return {
             texts: [input],
+            instructions,
             safe,
             rebuild: ([safeText]) => safeText,
         };
     }
     if (Array.isArray(input)) {
-        return { texts: input, safe, rebuild: (safeTexts) => safeTexts };
+        return {
+            texts: input,
+            instructions,
+            safe,
+            rebuild: (safeTexts) => safeTexts,
+        };
     }
 
     const targets = collectChatTextTargets(input);
     return {
         texts: targets.map((target) => target.text),
+        instructions: new Set(
+            targets.flatMap((target, index) =>
+                target.kind === "system" ||
+                INSTRUCTION_ROLES.has(input.messages[target.messageIndex].role)
+                    ? [index]
+                    : [],
+            ),
+        ),
         safe: input.safe as SafeValue,
         rebuild: (safeTexts) => rebuildChatInput(input, targets, safeTexts),
     };
