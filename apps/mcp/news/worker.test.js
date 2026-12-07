@@ -514,6 +514,45 @@ test("feed XML keeps inline Atom XHTML content in document order", () => {
     );
 });
 
+test("feed XML keeps an inline Atom XHTML summary in document order", () => {
+    const withSummary = parseFeed(
+        '<feed xmlns="http://www.w3.org/2005/Atom"><title>Atom</title><entry><title>E</title><summary type="xhtml"><div xmlns="http://www.w3.org/1999/xhtml"><p>Read <a href="https://example.com">this</a> now</p></div></summary><content type="text">Full content</content></entry></feed>',
+        "https://example.com/feed",
+        10,
+    );
+    assert.equal(
+        withSummary.entries[0].summary,
+        '<div xmlns="http://www.w3.org/1999/xhtml"><p>Read <a href="https://example.com">this</a> now</p></div>',
+    );
+});
+
+test("feed XML falls back to content when the Atom summary is empty", () => {
+    const emptySummary = parseFeed(
+        '<feed xmlns="http://www.w3.org/2005/Atom"><title>Atom</title><entry><title>E</title><summary/><content type="text">Full content</content></entry></feed>',
+        "https://example.com/feed",
+        10,
+    );
+    assert.equal(emptySummary.entries[0].summary, "Full content");
+});
+
+test("feed XML falls back to encoded when an RSS description is empty", () => {
+    const rss = parseFeed(
+        '<rss version="2.0" xmlns:content="http://purl.org/rss/1.0/modules/content/"><channel><title>T</title><item><title>E</title><description/><content:encoded><![CDATA[Full content]]></content:encoded></item></channel></rss>',
+        "https://example.com/feed",
+        10,
+    );
+    assert.equal(rss.entries[0].summary, "Full content");
+});
+
+test("feed XML falls back to content when the Atom summary is self-closing XHTML", () => {
+    const atom = parseFeed(
+        '<feed xmlns="http://www.w3.org/2005/Atom"><title>Atom</title><entry><title>E</title><summary type="xhtml"/><content type="text">Full content</content></entry></feed>',
+        "https://example.com/feed",
+        10,
+    );
+    assert.equal(atom.entries[0].summary, "Full content");
+});
+
 test("a self-closing Atom XHTML content does not swallow the next entry", () => {
     const atom = parseFeed(
         '<feed xmlns="http://www.w3.org/2005/Atom"><title>Atom</title><entry><title>Empty</title><content type="xhtml"/></entry><entry><title>Next</title><content type="xhtml"><div><p>Hello</p></div></content></entry></feed>',

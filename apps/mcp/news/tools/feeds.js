@@ -12,8 +12,8 @@ const escapeXmlText = (value) =>
     value.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
 const escapeInlineXhtml = (xml) =>
     xml.replace(
-        /(<content\b[^>]*\btype\s*=\s*["']xhtml["'][^>]*?(?<!\/)>)([\s\S]*?)(<\/content>)/gi,
-        (_, open, inner, close) => open + escapeXmlText(inner) + close,
+        /(<(content|summary)\b[^>]*\btype\s*=\s*["']xhtml["'][^>]*?(?<!\/)>)([\s\S]*?)(<\/\2>)/gi,
+        (_, open, _tag, inner, close) => open + escapeXmlText(inner) + close,
     );
 const cutCharacters = (value, limit) => {
     const characters = [...value];
@@ -84,10 +84,12 @@ export function parseFeed(xml, base, limit) {
             // Keep markup as data; do not promise an HTML sanitiser.
             summary: cutCharacters(
                 text(
-                    entry.description ??
-                        entry.encoded ??
-                        entry.summary ??
+                    [
+                        entry.description,
+                        entry.encoded,
+                        entry.summary,
                         entry.content,
+                    ].find((value) => (text(value) ?? "").trim() !== ""),
                 ) ?? "",
                 2000,
             ),
