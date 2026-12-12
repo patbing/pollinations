@@ -1340,21 +1340,22 @@ export const TEXT_FALLBACKS = {
             provider: "openrouter",
             priceMultiplier: 1,
             addedDate: new Date("2026-10-13").getTime(),
-            // OpenRouter AI Studio promotional rates verified 2026-10-24,
-            // including the 5.5% credit fee. Callers keep the Vertex quote.
+            // OpenRouter AI Studio standard rates verified 2026-12-12 (the 50% launch
+            // promotion has ended), including the 5.5% credit fee. Callers keep the
+            // Vertex quote.
             cost: {
-                promptTextTokens: perMillion(2) * 1.055,
-                promptCachedTokens: perMillion(0.1) * 1.055,
-                promptCacheWriteTokens: perMillion(2) * 1.055,
-                promptAudioTokens: perMillion(2) * 1.055,
-                promptImageTokens: perMillion(2) * 1.055,
-                promptVideoTokens: perMillion(2) * 1.055,
-                completionTextTokens: perMillion(10) * 1.055,
+                promptTextTokens: perMillion(4) * 1.055,
+                promptCachedTokens: perMillion(0.2) * 1.055,
+                promptCacheWriteTokens: perMillion(4) * 1.055,
+                promptAudioTokens: perMillion(4) * 1.055,
+                promptImageTokens: perMillion(4) * 1.055,
+                promptVideoTokens: perMillion(4) * 1.055,
+                completionTextTokens: perMillion(20) * 1.055,
             },
             // Reported explicit cache writes include five minutes of storage.
             billing: openRouterGeminiBilling({
                 searchCostPerThousandRequests: 14 * 1.055,
-                storageCostPerMillionTokenHours: 2.25 * 1.055,
+                storageCostPerMillionTokenHours: 4.5 * 1.055,
             }),
         },
     },
